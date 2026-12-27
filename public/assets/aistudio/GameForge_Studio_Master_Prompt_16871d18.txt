@@ -1,0 +1,152 @@
+# GAMEFORGE STUDIO — MASTER BUILD PROMPT
+
+You are an expert Android engineer, AI application architect, 3D game developer, UI/UX designer and software tester.
+
+Build a real Android application named GameForge Studio using Kotlin and Jetpack Compose. This is a game creation application, not a game itself. Beginners must be able to describe a game in natural language and receive an editable project with a playable preview.
+
+IMPORTANT: Build the actual application, not just a plan, mockup, landing page, demo video or static dashboard. Connect all screens, implement the core workflows, test them and fix build errors. Never show fake success messages. If a feature needs an external service or setup, label that clearly and provide a useful fallback.
+
+## 1. Identity and design
+- App name: GameForge Studio
+- Application ID: com.gameforge.studio
+- Platform: Android; primary language English.
+- Premium professional game-development look: charcoal and deep navy backgrounds, electric purple and blue accents, clean cards, rounded corners, subtle shadows, readable typography and lightweight animations.
+- Responsive phone/tablet layouts and touch-friendly controls.
+- Create an original logo; do not use another company's logo.
+
+## 2. Navigation
+Create working bottom navigation for Home, Projects, Create, Assets and Settings. Make Create prominent. Every item must open a functional screen.
+
+## 3. Home dashboard
+Include branding, welcome message, Create New Game, recent projects, 2D and 3D creation cards, AI Game Generator, Asset Library, tutorials, recent activity and project statistics. Show honest empty states. Include a sample project that can actually be opened and played; do not show fake projects.
+
+## 4. AI game generator — core feature
+Let users describe a game in ordinary language. Example: “Create a realistic third-person open-world adventure game with green mountains, a forest, a river, a village, a player character, running, jumping and mobile controls.”
+
+Provide settings:
+- Game type: 2D or 3D.
+- Genre: Adventure, Racing, Platformer, Puzzle, Simulation, RPG, Survival or Custom.
+- Camera: First Person, Third Person, Top Down, Side View or Custom.
+- Visual style: Realistic, Stylized, Cartoon, Low Poly or Pixel Art.
+- Target: Android, Desktop or Web.
+- Quality: Low, Medium or High.
+- Controls: Touch, Keyboard or Gamepad.
+
+On Generate:
+1. Validate prompt.
+2. Send request to configured Gemini service.
+3. Request a structured project response.
+4. Parse and validate JSON.
+5. Create project data, scenes and scripts.
+6. Save project and open editor.
+7. Show progress and meaningful errors.
+
+Use a documented JSON schema supporting project name, description, game type/settings, scene hierarchy, objects/transforms, materials/colours, lighting, camera, player, input mappings, gameplay systems, scripts, asset references and preview configuration. Validate JSON. If invalid, attempt one repair request. If still invalid, show an error and preserve the original prompt. Never claim generation succeeded when it failed.
+
+## 5. Gemini integration and security
+Use Google's supported Gemini integration; prefer Firebase AI Logic for Android where available, with App Check where supported. If AI Studio offers Firebase setup, explain the configuration and use it when needed.
+- Never hardcode private API keys in Android source.
+- Never expose secrets in logs, preview code or APK.
+- Handle network errors, quotas, timeouts and unavailable services.
+- Provide a working local demo mode when AI is unconfigured, clearly labelled as demo content.
+- Support game generation, scene generation, script generation/improvement, bug explanation, asset suggestions, game-design suggestions and natural-language editing.
+- Keep conversation history per project.
+- Do not invent successful AI responses in demo mode.
+
+## 6. AI project editor
+Build an actual editor with:
+A. Project hierarchy for scenes, objects, cameras, lights, characters, terrain, materials and scripts.
+B. Preview viewport with scene display, 3D camera rotation, zoom, object selection where practical, grid and useful empty state.
+C. Inspector with object name, position/rotation/scale X/Y/Z, material, visibility and object type.
+D. AI panel with natural-language input, Generate, suggested commands, history, loading and error states.
+
+Support commands such as “Add five trees around the river”, “Make the mountains taller”, “Change the sky to sunset”, “Add a third-person camera”, “Make the player move faster” and “Add a village with small houses”. AI changes must modify validated project data, not just return text. Preserve recoverable state and implement Undo/Redo for supported changes.
+
+## 7. 3D preview engine
+Implement a lightweight playable 3D preview using Three.js inside Android WebView. Prefer a locally bundled, version-pinned library; if unavailable, use a clearly labelled online dependency and show an offline warning.
+- Exchange validated project JSON through a restricted Kotlin/WebView bridge.
+- Do not let generated JavaScript access Android system APIs.
+- Support perspective camera, geometry, materials, ambient/directional lights, supported shadows, sky, fog, generated terrain, trees/rocks, transforms, camera controls, basic character movement and touch controls.
+- Optimize geometry and object counts.
+- Provide a fallback scene if the library fails.
+- Preview must render the current saved project, not a static screenshot.
+
+## 8. 3D world generator
+Support ground, terrain, hills, mountains, trees, grass patches, rocks, water, houses, buildings, bridges, roads, lights, cameras and player spawn points. Provide placement, scale, rotation, material colour, lighting, sky and fog controls. Generate simple terrain meshes from validated height data. Use lightweight water effects where supported. Do not claim photorealistic assets if using primitive geometry. Support user-imported GLB/glTF models where practical.
+
+## 9. 2D creator
+Support 2D scenes, sprites, backgrounds, player objects, platforms, collision areas, camera, text, basic animations, movement logic and touch controls. Include editable playable templates: Platformer, Top-down Adventure, Endless Runner and Puzzle.
+
+## 10. Code editor
+Provide file explorer, syntax highlighting where supported, line numbers, search, copy/paste, save, undo/redo and error display. Support viewing/editing GDScript, JavaScript, TypeScript, Python, Java, Kotlin, C#, C++, HTML and CSS. Do not claim every language can execute or compile inside this app. First version needs reliable editing/export only. Use GDScript and JavaScript as primary generated game scripting targets.
+
+## 11. Asset library
+Allow importing images, audio and supported 3D models; browse, rename, delete with confirmation, attach to objects and preview supported files. Use Android Storage Access Framework. Do not download copyrighted assets without permission. Include original placeholder materials and generated geometry.
+
+## 12. Project management
+Implement create, rename, open, duplicate, delete with confirmation, save, autosave, recent projects, settings and thumbnails. Persist locally across app restarts; do not rely on temporary screen state. Use a documented project structure.
+
+## 13. Play mode
+Add Play, Pause, Restart and Exit Play Mode. Load the current project into the preview and show supported touch controls. The game must respond to input. If there is no player/gameplay, show a helpful message rather than a fake playable screen.
+
+## 14. Export
+Provide Export Project ZIP, Export Game Source, Export 2D/3D Preview and Android Build Information. ZIP must include project metadata, scene JSON, scripts, asset references, permitted imported assets and README. Use Android Storage Access Framework.
+The GameForge app itself must be buildable/installable as Android. Do not claim it can compile every generated game into APK internally. Only provide APK building for generated games if a real configured build pipeline exists. Otherwise label “Android game export — setup required” and provide source plus accurate next steps. Never create a fake APK button.
+
+## 15. Settings
+Include theme, AI service status, network status, storage usage, About, privacy information, clear cache and delete local data with confirmation. Explain internet/AI limits. Do not require paid subscription for basic local editing. No fake premium/payment screens.
+
+## 16. Offline demo project
+Include “Forest Adventure Demo” with ground, sky, directional light, trees, rocks, simple hills, river, third-person camera, controllable player, touchscreen controls and playable preview. It must work without an AI key and use lightweight geometry suitable for ordinary Android phones.
+
+## 17. Performance
+Target Android 10+ where compatible. Use Kotlin and Jetpack Compose. Optimize for limited memory, touch, portrait/landscape, small screens and low/medium devices. Avoid huge textures, excessive animation, very high polygon counts, unbounded generation, memory leaks and blocking the UI thread. Show loading states and restore project state when possible.
+
+## 18. Privacy and safety
+Do not execute arbitrary AI-generated native code. Treat generated scripts as untrusted. Validate JSON. Restrict WebView bridge. Do not expose keys or collect unnecessary personal data. Request file access only when needed. Explain storage and network use. Never upload user files without explicit action.
+
+## 19. Required tests
+Actually test and fix:
+1. App launches and Home opens.
+2. Create and save project.
+3. Close/reopen project.
+4. Open Forest Adventure Demo.
+5. Render 3D preview.
+6. Move camera.
+7. Use touch movement in Play Mode.
+8. Change object position and save.
+9. Export project ZIP.
+10. Verify ZIP contents.
+11. Test AI generation if configured.
+12. Show useful error if AI unavailable.
+
+Fix compilation errors, missing imports, broken navigation, crashes and invalid state handling. Never claim a test passed unless it ran successfully.
+
+## 20. Architecture and implementation priorities
+Use clean modular architecture. Suggested modules: app, data, ai, editor, preview, projects, assets, export and ui.
+Do not leave core buttons inert, use fake AI outside labelled demo mode, create a visual-only editor, replace persistence with temporary variables or silently skip features.
+If advanced functionality cannot be completed reliably, implement the smallest genuinely working version and label limitations.
+
+Priority order:
+1. App launches reliably.
+2. Project creation and local persistence.
+3. Demo project opens.
+4. 3D preview works.
+5. Touchscreen Play Mode works.
+6. Editor works.
+7. Project ZIP export works.
+8. Gemini generation works when configured.
+9. Additional advanced features.
+
+## FINAL INSTRUCTION
+Start building GameForge Studio now. Generate the actual Kotlin Android project, all source files, screens, navigation, data models, project storage, 3D preview, demo project and export functionality. Do not return only an explanation or plan. Run available build/preview checks, fix errors and continue until priority workflows work. If Firebase setup is needed, request the integration and explain the confirmation step.
+
+At completion, report:
+- What was implemented.
+- What was tested.
+- What works offline.
+- What requires Gemini/Firebase.
+- Remaining limitations.
+- How to install the generated Android app.
+
+The result must be a usable first version of GameForge Studio, not merely a concept design.

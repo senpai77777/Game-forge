@@ -1,0 +1,826 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0A0D14; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<script>
+(function() {
+  "use strict";
+
+  // --- Restricted Bridge Helper ---
+  function notifyReady(mode) {
+    try { if (window.ForgeBridge && window.ForgeBridge.onEngineReady) window.ForgeBridge.onEngineReady(mode); } catch (_) {}
+  }
+  function notifySelect(id) {
+    try { if (window.ForgeBridge && window.ForgeBridge.onObjectSelected) window.ForgeBridge.onObjectSelected(id || ""); } catch (_) {}
+  }
+  function notifyError(msg) {
+    try { if (window.ForgeBridge && window.ForgeBridge.onEngineError) window.ForgeBridge.onEngineError(String(msg)); } catch (_) {}
+  }
+  function notifyHud(info) {
+    try { if (window.ForgeBridge && window.ForgeBridge.onHudUpdate) window.ForgeBridge.onHudUpdate(info); } catch (_) {}
+  }
+
+  // --- Math Helpers (Column-Major 4x4) ---
+  function mat4Identity() {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  }
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        o[c*4+r] = a[0*4+r]*b[c*4+0] + a[1*4+r]*b[c*4+1] + a[2*4+r]*b[c*4+2] + a[3*4+r]*b[c*4+3];
+      }
+    }
+    return o;
+  }
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad / 2);
+    const nf = 1 / (near - far);
+    return new Float32Array([
+      f/aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far+near)*nf, -1,
+      0, 0, (2*far*near)*nf, 0
+    ]);
+  }
+  function mat4LookAt(eye, target, up) {
+    let zx = eye[0]-target[0], zy = eye[1]-target[1], zz = eye[2]-target[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx/=len; zy/=len; zz/=len;
+    let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx/=len; xy/=len; xz/=len;
+    const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx*eye[0]+xy*eye[1]+xz*eye[2]),
+      -(yx*eye[0]+yy*eye[1]+yz*eye[2]),
+      -(zx*eye[0]+zy*eye[1]+zz*eye[2]),
+      1
+    ]);
+  }
+  function mat4TRS(px, py, pz, rxDeg, ryDeg, rzDeg, sx, sy, sz) {
+    const rx = rxDeg*Math.PI/180, ry = ryDeg*Math.PI/180, rz = rzDeg*Math.PI/180;
+    const cx = Math.cos(rx), sxr = Math.sin(rx);
+    const cy = Math.cos(ry), syr = Math.sin(ry);
+    const cz = Math.cos(rz), szr = Math.sin(rz);
+    const t = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, px,py,pz,1]);
+    const my = new Float32Array([cy,0,-syr,0, 0,1,0,0, syr,0,cy,0, 0,0,0,1]);
+    const mx = new Float32Array([1,0,0,0, 0,cx,sxr,0, 0,-sxr,cx,0, 0,0,0,1]);
+    const mz = new Float32Array([cz,szr,0,0, -szr,cz,0,0, 0,0,1,0, 0,0,0,1]);
+    const ms = new Float32Array([sx,0,0,0, 0,sy,0,0, 0,0,sz,0, 0,0,0,1]);
+    return mat4Mul(t, mat4Mul(my, mat4Mul(mx, mat4Mul(mz, ms))));
+  }
+  function hexToRgb(hex, fallback) {
+    const h = (hex || fallback || "#64748B").replace("#", "");
+    if (!/^[0-9a-fA-F]{6}$/.test(h)) return [0.4, 0.45, 0.55];
+    return [parseInt(h.slice(0,2),16)/255, parseInt(h.slice(2,4),16)/255, parseInt(h.slice(4,6),16)/255];
+  }
+  function norm3(v) {
+    const l = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0]/l, v[1]/l, v[2]/l];
+  }
+
+  // --- Global Engine State ---
+  const canvas = document.getElementById("glcanvas");
+  let gl = null;
+  let ctx2d = null;
+  let useWebGL = false;
+
+  let project = null;
+  let scene = { objects: [], environment: { skyTopHex:"#1E6FD9", skyBottomHex:"#BBE6FF", fogHex:"#C4E2F5", fogDensity:0.011, ambientIntensity:0.68, sunIntensity:1.3, sunColorHex:"#FFF3C7", showGrid:true } };
+  let selectedId = null;
+  let showGrid = true;
+  let playMode = false;
+  let paused = false;
+  let cameraMode = "THIRD_PERSON";
+
+  // Orbit Camera
+  let camYaw = 0.48;
+  let camPitch = 0.42;
+  let camDist = 28;
+  let camTarget = [0, 1.5, 0];
+
+  // Play Mode Physics
+  const player = { x: 0, y: 0.1, z: 10, vx: 0, vy: 0, vz: 0, yaw: Math.PI, grounded: true, walkPhase: 0 };
+  const input = { dx: 0, dz: 0, sprint: false };
+  let simTime = 0;
+  let lastFrame = performance.now();
+  let frameCounter = 0;
+  let fpsTimer = 0;
+  let currentFps = 0;
+  let lastEye = [0, 10, 20];
+  let lastVP = mat4Identity();
+
+  // Touch State
+  const pointers = new Map();
+  let tapDownPos = null;
+  let pinchStartDist = 0;
+  let pinchStartCamDist = 28;
+
+  // WebGL Program & Geometry Cache
+  let prog = null, skyProg = null, lineProg = null;
+  let uLoc = {}, sLoc = {}, lLoc = {};
+  const meshes = {};
+  let gridBuf = null, gridCount = 0;
+
+  function initWebGL() {
+    try {
+      gl = canvas.getContext("webgl", { antialias: true, alpha: false, preserveDrawingBuffer: false })
+        || canvas.getContext("experimental-webgl", { antialias: true });
+      if (!gl) return false;
+
+      const vsSrc = `
+        attribute vec3 aPos;
+        attribute vec3 aNorm;
+        uniform mat4 uVP;
+        uniform mat4 uModel;
+        varying vec3 vNorm;
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = uModel * vec4(aPos, 1.0);
+          vWorldPos = wp.xyz;
+          vNorm = normalize(mat3(uModel) * aNorm);
+          gl_Position = uVP * wp;
+        }
+      `;
+      const fsSrc = `
+        precision mediump float;
+        varying vec3 vNorm;
+        varying vec3 vWorldPos;
+        uniform vec3 uColor;
+        uniform vec3 uEmissive;
+        uniform vec3 uSunDir;
+        uniform vec3 uSunColor;
+        uniform float uAmbient;
+        uniform float uSunIntensity;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform vec3 uCamPos;
+        uniform float uOpacity;
+        uniform float uSelected;
+        uniform float uHighlightSnow;
+        void main() {
+          vec3 N = normalize(vNorm);
+          vec3 L = normalize(uSunDir);
+          vec3 V = normalize(uCamPos - vWorldPos);
+          vec3 H = normalize(L + V);
+          float diff = max(dot(N, L), 0.0);
+          float hemi = 0.5 + 0.5 * N.y;
+          float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.18;
+          vec3 base = uColor;
+          if (uHighlightSnow > 0.5) {
+            float rock = smoothstep(5.5, 9.0, vWorldPos.y);
+            float snow = smoothstep(10.5, 13.5, vWorldPos.y);
+            base = mix(base, vec3(0.45, 0.49, 0.52), rock * (1.0 - smoothstep(0.75, 0.98, N.y) * 0.5));
+            base = mix(base, vec3(0.92, 0.95, 0.98), snow * smoothstep(0.2, 0.85, N.y));
+          }
+          vec3 ambient = base * uAmbient * (0.72 + 0.28 * hemi);
+          vec3 lit = ambient + base * uSunColor * diff * uSunIntensity * 0.72 + uSunColor * spec * uSunIntensity + uEmissive;
+          if (uSelected > 0.5) {
+            lit = mix(lit, vec3(0.55, 0.36, 0.96), 0.28);
+          }
+          float dist = length(vWorldPos - uCamPos);
+          float fogFactor = clamp(1.0 - exp(-pow(dist * uFogDensity, 1.35)), 0.0, 0.92);
+          vec3 col = mix(lit, uFogColor, fogFactor);
+          gl_FragColor = vec4(col, uOpacity);
+        }
+      `;
+      prog = compileProgram(vsSrc, fsSrc);
+      if (!prog) return false;
+      uLoc = {
+        aPos: gl.getAttribLocation(prog, "aPos"),
+        aNorm: gl.getAttribLocation(prog, "aNorm"),
+        uVP: gl.getUniformLocation(prog, "uVP"),
+        uModel: gl.getUniformLocation(prog, "uModel"),
+        uColor: gl.getUniformLocation(prog, "uColor"),
+        uEmissive: gl.getUniformLocation(prog, "uEmissive"),
+        uSunDir: gl.getUniformLocation(prog, "uSunDir"),
+        uSunColor: gl.getUniformLocation(prog, "uSunColor"),
+        uAmbient: gl.getUniformLocation(prog, "uAmbient"),
+        uSunIntensity: gl.getUniformLocation(prog, "uSunIntensity"),
+        uFogColor: gl.getUniformLocation(prog, "uFogColor"),
+        uFogDensity: gl.getUniformLocation(prog, "uFogDensity"),
+        uCamPos: gl.getUniformLocation(prog, "uCamPos"),
+        uOpacity: gl.getUniformLocation(prog, "uOpacity"),
+        uSelected: gl.getUniformLocation(prog, "uSelected"),
+        uHighlightSnow: gl.getUniformLocation(prog, "uHighlightSnow"),
+      };
+
+      const skyVS = `attribute vec2 aPos; varying float vY; void main(){ vY = aPos.y * 0.5 + 0.5; gl_Position = vec4(aPos, 0.9999, 1.0); }`;
+      const skyFS = `precision mediump float; varying float vY; uniform vec3 uTop; uniform vec3 uBottom; void main(){ gl_FragColor = vec4(mix(uBottom, uTop, clamp(pow(vY, 0.78), 0.0, 1.0)), 1.0); }`;
+      skyProg = compileProgram(skyVS, skyFS);
+      sLoc = {
+        aPos: gl.getAttribLocation(skyProg, "aPos"),
+        uTop: gl.getUniformLocation(skyProg, "uTop"),
+        uBottom: gl.getUniformLocation(skyProg, "uBottom"),
+      };
+
+      const lineVS = `attribute vec3 aPos; uniform mat4 uVP; void main(){ gl_Position = uVP * vec4(aPos, 1.0); }`;
+      const lineFS = `precision mediump float; uniform vec4 uColor; void main(){ gl_FragColor = uColor; }`;
+      lineProg = compileProgram(lineVS, lineFS);
+      lLoc = {
+        aPos: gl.getAttribLocation(lineProg, "aPos"),
+        uVP: gl.getUniformLocation(lineProg, "uVP"),
+        uColor: gl.getUniformLocation(lineProg, "uColor"),
+      };
+
+      buildMeshes();
+      buildGrid();
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      return true;
+    } catch (e) {
+      notifyError("WebGL unavailable, switching to Canvas fallback: " + e.message);
+      return false;
+    }
+  }
+
+  function compileProgram(vs, fs) {
+    const v = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(v, vs); gl.compileShader(v);
+    if (!gl.getShaderParameter(v, gl.COMPILE_STATUS)) return null;
+    const f = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(f, fs); gl.compileShader(f);
+    if (!gl.getShaderParameter(f, gl.COMPILE_STATUS)) return null;
+    const p = gl.createProgram();
+    gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return null;
+    return p;
+  }
+
+  function uploadMesh(posArr, normArr) {
+    const pb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posArr), gl.STATIC_DRAW);
+    const nb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, nb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normArr), gl.STATIC_DRAW);
+    return { pb, nb, count: posArr.length / 3 };
+  }
+
+  function pushTri(pos, nrm, a, b, c) {
+    const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+    const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+    const n = norm3([uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx]);
+    pos.push(a[0],a[1],a[2], b[0],b[1],b[2], c[0],c[1],c[2]);
+    nrm.push(n[0],n[1],n[2], n[0],n[1],n[2], n[0],n[1],n[2]);
+  }
+  function pushQuad(pos, nrm, a, b, c, d) {
+    pushTri(pos, nrm, a, b, c);
+    pushTri(pos, nrm, a, c, d);
+  }
+
+  function buildMeshes() {
+    // Sky Quad
+    const sq = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, sq);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    meshes.sky = { pb: sq, count: 4 };
+
+    // Unit Box centered at bottom Y=0..1, X=-0.5..0.5, Z=-0.5..0.5
+    {
+      const p=[], n=[];
+      const v0=[-0.5,0,-0.5], v1=[0.5,0,-0.5], v2=[0.5,1,-0.5], v3=[-0.5,1,-0.5];
+      const v4=[-0.5,0, 0.5], v5=[0.5,0, 0.5], v6=[0.5,1, 0.5], v7=[-0.5,1, 0.5];
+      pushQuad(p,n,v4,v5,v6,v7); // Front
+      pushQuad(p,n,v1,v0,v3,v2); // Back
+      pushQuad(p,n,v3,v7,v6,v2); // Top
+      pushQuad(p,n,v0,v1,v5,v4); // Bottom
+      pushQuad(p,n,v5,v1,v2,v6); // Right
+      pushQuad(p,n,v0,v4,v7,v3); // Left
+      meshes.box = uploadMesh(p, n);
+    }
+
+    // Cone (Y=0..1, radius 0.5)
+    function makeCone(segs, radiusBot, radiusTop, yBot, yTop) {
+      const p=[], n=[];
+      for (let i=0; i<segs; i++) {
+        const a0 = i/segs*Math.PI*2, a1 = (i+1)/segs*Math.PI*2;
+        const c0=Math.cos(a0), s0=Math.sin(a0), c1=Math.cos(a1), s1=Math.sin(a1);
+        const b0=[c0*radiusBot, yBot, s0*radiusBot], b1=[c1*radiusBot, yBot, s1*radiusBot];
+        const t0=[c0*radiusTop, yTop, s0*radiusTop], t1=[c1*radiusTop, yTop, s1*radiusTop];
+        if (radiusTop < 0.01) {
+          pushTri(p,n, b1, b0, [0,yTop,0]);
+        } else {
+          pushQuad(p,n, b1, b0, t0, t1);
+          pushTri(p,n, [0,yTop,0], t1, t0);
+        }
+        pushTri(p,n, [0,yBot,0], b0, b1);
+      }
+      return uploadMesh(p, n);
+    }
+    meshes.cone = makeCone(8, 0.5, 0.0, 0, 1);
+    meshes.trunk = makeCone(7, 0.5, 0.34, 0, 1);
+    meshes.mountain = makeCone(11, 0.55, 0.06, 0, 1);
+
+    // Pitched Roof (triangle prism)
+    {
+      const p=[], n=[];
+      const fL=[-0.56,0,0.56], fR=[0.56,0,0.56], fT=[0,0.6,0.56];
+      const bL=[-0.56,0,-0.56], bR=[0.56,0,-0.56], bT=[0,0.6,-0.56];
+      pushTri(p,n,fL,fR,fT);
+      pushTri(p,n,bR,bL,bT);
+      pushQuad(p,n,fR,bR,bT,fT);
+      pushQuad(p,n,bL,fL,fT,bT);
+      meshes.roof = uploadMesh(p, n);
+    }
+
+    // Faceted Rock / Sphere
+    {
+      const p=[], n=[];
+      const lat=6, lon=9;
+      for (let i=0;i<lat;i++) {
+        const t0 = i/lat*Math.PI, t1 = (i+1)/lat*Math.PI;
+        for (let j=0;j<lon;j++) {
+          const f0 = j/lon*Math.PI*2, f1 = (j+1)/lon*Math.PI*2;
+          function pt(t,f) { return [0.5*Math.sin(t)*Math.cos(f), 0.5+0.5*Math.cos(t), 0.5*Math.sin(t)*Math.sin(f)]; }
+          const a=pt(t0,f0), b=pt(t1,f0), c=pt(t1,f1), d=pt(t0,f1);
+          if (i>0) pushTri(p,n,a,b,c);
+          if (i<lat-1) pushTri(p,n,a,c,d);
+        }
+      }
+      meshes.sphere = uploadMesh(p, n);
+    }
+
+    // Diamond / Coin / Gem
+    {
+      const p=[], n=[];
+      const segs = 6;
+      const top=[0,1,0], bot=[0,0,0];
+      for (let i=0;i<segs;i++){
+        const a0=i/segs*Math.PI*2, a1=(i+1)/segs*Math.PI*2;
+        const m0=[0.42*Math.cos(a0),0.5,0.42*Math.sin(a0)], m1=[0.42*Math.cos(a1),0.5,0.42*Math.sin(a1)];
+        pushTri(p,n,m1,m0,top);
+        pushTri(p,n,m0,m1,bot);
+      }
+      meshes.gem = uploadMesh(p, n);
+    }
+  }
+
+  function buildGrid() {
+    const verts = [];
+    const half = 40, step = 4;
+    for (let i = -half; i <= half; i += step) {
+      verts.push(i, 0.03, -half, i, 0.03, half);
+      verts.push(-half, 0.03, i, half, 0.03, i);
+    }
+    gridBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+    gridCount = verts.length / 3;
+  }
+
+  // --- Drawing Helpers ---
+  function drawMesh(mesh, model, colorHex, opts) {
+    opts = opts || {};
+    const c = hexToRgb(colorHex);
+    const em = hexToRgb(opts.emissive || "#000000");
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.pb);
+    gl.enableVertexAttribArray(uLoc.aPos);
+    gl.vertexAttribPointer(uLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.nb);
+    gl.enableVertexAttribArray(uLoc.aNorm);
+    gl.vertexAttribPointer(uLoc.aNorm, 3, gl.FLOAT, false, 0, 0);
+    gl.uniformMatrix4fv(uLoc.uModel, false, model);
+    gl.uniform3f(uLoc.uColor, c[0], c[1], c[2]);
+    gl.uniform3f(uLoc.uEmissive, em[0], em[1], em[2]);
+    gl.uniform1f(uLoc.uOpacity, opts.opacity != null ? opts.opacity : 1.0);
+    gl.uniform1f(uLoc.uSelected, opts.selected ? 1.0 : 0.0);
+    gl.uniform1f(uLoc.uHighlightSnow, opts.snow ? 1.0 : 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+  }
+
+  function renderObjectGL(o) {
+    if (o.visible === false) return;
+    if (playMode && (o.type === "CAMERA" || o.type === "LIGHT")) return;
+    const p = o.position || {x:0,y:0,z:0};
+    const r = o.rotation || {x:0,y:0,z:0};
+    const s = o.scale || {x:1,y:1,z:1};
+    const col = (o.material && o.material.colorHex) || "#64748B";
+    const op = (o.material && o.material.opacity != null) ? o.material.opacity : 1.0;
+    const sel = (!playMode && o.id === selectedId);
+    const base = mat4TRS(p.x, p.y, p.z, r.x, r.y, r.z, 1, 1, 1);
+
+    switch (o.type) {
+      case "GROUND":
+      case "TERRAIN":
+        drawMesh(meshes.box, mat4TRS(p.x, p.y - 0.5, p.z, r.x, r.y, r.z, s.x, 0.5, s.z), col, { selected: sel });
+        break;
+      case "WATER": {
+        const waveY = Math.sin(simTime * 1.8) * 0.035;
+        drawMesh(meshes.box, mat4TRS(p.x, p.y + waveY - 0.05, p.z, r.x, r.y, r.z, s.x, Math.max(0.15, s.y), s.z), col, { opacity: Math.min(0.86, op), emissive: "#0B3B59", selected: sel });
+        break;
+      }
+      case "ROAD":
+        drawMesh(meshes.box, mat4TRS(p.x, p.y, p.z, r.x, r.y, r.z, s.x, Math.max(0.06, s.y), s.z), col, { selected: sel });
+        break;
+      case "BRIDGE":
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0, 0, 0, 0, 0, s.x, s.y, s.z)), col, { selected: sel });
+        // Side guardrails
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, s.y, s.z*0.44, 0, 0, 0, s.x, 0.45, 0.14)), "#6B442A", { selected: sel });
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, s.y, -s.z*0.44, 0, 0, 0, s.x, 0.45, 0.14)), "#6B442A", { selected: sel });
+        break;
+      case "MOUNTAIN":
+      case "HILL":
+        drawMesh(meshes.mountain, mat4TRS(p.x, p.y - 0.2, p.z, r.x, r.y, r.z, s.x, s.y, s.z), col, { snow: o.type === "MOUNTAIN", selected: sel });
+        break;
+      case "TREE": {
+        drawMesh(meshes.trunk, mat4Mul(base, mat4TRS(0, 0, 0, 0, 0, 0, 0.36*s.x, 1.5*s.y, 0.36*s.z)), "#6E472B", { selected: sel });
+        drawMesh(meshes.cone, mat4Mul(base, mat4TRS(0, 1.1*s.y, 0, 0, 0, 0, 2.3*s.x, 1.9*s.y, 2.3*s.z)), col, { selected: sel });
+        drawMesh(meshes.cone, mat4Mul(base, mat4TRS(0, 2.15*s.y, 0, 0, 20, 0, 1.75*s.x, 1.7*s.y, 1.75*s.z)), col, { selected: sel });
+        drawMesh(meshes.cone, mat4Mul(base, mat4TRS(0, 3.1*s.y, 0, 0, 40, 0, 1.15*s.x, 1.4*s.y, 1.15*s.z)), col, { selected: sel });
+        break;
+      }
+      case "GRASS":
+        drawMesh(meshes.cone, mat4Mul(base, mat4TRS(-0.25, 0, 0, 0, 0, 10, 0.55*s.x, 0.65*s.y, 0.55*s.z)), col, { selected: sel });
+        drawMesh(meshes.cone, mat4Mul(base, mat4TRS(0.25, 0, 0.15, 0, 25, -12, 0.5*s.x, 0.8*s.y, 0.5*s.z)), col, { selected: sel });
+        break;
+      case "ROCK":
+        drawMesh(meshes.sphere, mat4TRS(p.x, p.y - 0.1, p.z, r.x, r.y, r.z, s.x, s.y, s.z), col, { selected: sel });
+        break;
+      case "HOUSE":
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0, 0, 0, 0, 0, s.x, s.y*0.7, s.z)), col, { selected: sel });
+        drawMesh(meshes.roof, mat4Mul(base, mat4TRS(0, s.y*0.68, 0, 0, 0, 0, s.x, s.y*0.85, s.z)), "#B55239", { selected: sel });
+        // Door & glowing window
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0, s.z*0.51, 0, 0, 0, s.x*0.24, s.y*0.42, 0.08)), "#5C3A21");
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(-s.x*0.28, s.y*0.28, s.z*0.51, 0, 0, 0, s.x*0.18, s.y*0.18, 0.08)), "#FDE68A", { emissive: "#B45309" });
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(s.x*0.28, s.y*0.28, s.z*0.51, 0, 0, 0, s.x*0.18, s.y*0.18, 0.08)), "#FDE68A", { emissive: "#B45309" });
+        break;
+      case "BUILDING":
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0, 0, 0, 0, 0, s.x, s.y, s.z)), col, { selected: sel });
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, s.y*0.35, s.z*0.51, 0, 0, 0, s.x*0.82, s.y*0.09, 0.08)), "#7DD3FC", { emissive: "#0284C7" });
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, s.y*0.65, s.z*0.51, 0, 0, 0, s.x*0.82, s.y*0.09, 0.08)), "#A78BFA", { emissive: "#6D28D9" });
+        break;
+      case "COIN": {
+        const bob = Math.sin(simTime * 3.0 + p.x) * 0.2;
+        drawMesh(meshes.gem, mat4TRS(p.x, p.y + bob, p.z, 0, simTime * 90, 0, s.x, s.y, s.z), col, { emissive: "#92400E", selected: sel });
+        break;
+      }
+      case "SPHERE":
+        drawMesh(meshes.sphere, mat4TRS(p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z), col, { selected: sel });
+        break;
+      case "ENEMY":
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0.1, 0, 0, simTime*40, 0, s.x, s.y, s.z)), col, { emissive: "#7F1D1D", selected: sel });
+        break;
+      case "CAMERA":
+        drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0, 0, 0, 0, 0, 0.65, 0.45, 0.9)), "#38BDF8", { emissive: "#0369A1", selected: sel });
+        drawMesh(meshes.cone, mat4Mul(base, mat4TRS(0, 0.22, -0.5, -90, 0, 0, 0.55, 0.55, 0.55)), "#7DD3FC", { emissive: "#0284C7" });
+        break;
+      case "LIGHT":
+        drawMesh(meshes.sphere, mat4TRS(p.x, p.y, p.z, 0, 0, 0, 1.1, 1.1, 1.1), "#FEF08A", { emissive: "#F59E0B", selected: sel });
+        break;
+      case "PLAYER_SPAWN":
+        if (!playMode) {
+          drawPlayerCharacter(p.x, p.y, p.z, r.y * Math.PI / 180, 0, sel);
+        }
+        break;
+      default:
+        drawMesh(meshes.box, mat4TRS(p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z), col, { opacity: op, selected: sel });
+        break;
+    }
+
+    if (sel) {
+      // Subtle floating selection ring
+      drawMesh(meshes.box, mat4TRS(p.x, p.y + 0.08, p.z, 0, 0, 0, Math.max(1.5, s.x * 1.12), 0.06, Math.max(1.5, s.z * 1.12)), "#A78BFA", { emissive: "#7C3AED", opacity: 0.45 });
+    }
+  }
+
+  function drawPlayerCharacter(px, py, pz, yawRad, phase, selected) {
+    const bodyHex = (project && project.player && project.player.colorHex) || "#8B5CF6";
+    const accentHex = (project && project.player && project.player.accentHex) || "#38BDF8";
+    const base = mat4TRS(px, py, pz, 0, yawRad * 180 / Math.PI, 0, 1, 1, 1);
+    const swing = Math.sin(phase) * 28;
+    // Legs
+    drawMesh(meshes.box, mat4Mul(base, mat4TRS(-0.18, 0.0, 0, swing, 0, 0, 0.24, 0.72, 0.24)), "#1E293B", { selected });
+    drawMesh(meshes.box, mat4Mul(base, mat4TRS( 0.18, 0.0, 0, -swing, 0, 0, 0.24, 0.72, 0.24)), "#1E293B", { selected });
+    // Torso
+    drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 0.72, 0, 0, 0, 0, 0.62, 0.72, 0.36)), bodyHex, { selected });
+    // Arms
+    drawMesh(meshes.box, mat4Mul(base, mat4TRS(-0.42, 0.78, 0, -swing*0.9, 0, 0, 0.2, 0.62, 0.2)), accentHex, { selected });
+    drawMesh(meshes.box, mat4Mul(base, mat4TRS( 0.42, 0.78, 0,  swing*0.9, 0, 0, 0.2, 0.62, 0.2)), accentHex, { selected });
+    // Head + visor
+    drawMesh(meshes.sphere, mat4Mul(base, mat4TRS(0, 1.48, 0, 0, 0, 0, 0.46, 0.48, 0.46)), "#FDE6C4", { selected });
+    drawMesh(meshes.box, mat4Mul(base, mat4TRS(0, 1.66, 0.18, 0, 0, 0, 0.36, 0.12, 0.14)), "#0F172A");
+    // Contact shadow disc
+    drawMesh(meshes.sphere, mat4TRS(px, 0.02, pz, 0, 0, 0, 1.0, 0.05, 1.0), "#000000", { opacity: 0.26 });
+  }
+
+  function stepSimulation(dt) {
+    simTime += dt;
+    if (!playMode || paused) return;
+    const cfg = (project && project.player) || { moveSpeed: 6.5, sprintMultiplier: 1.65, jumpForce: 8.5, gravity: 20 };
+    const speed = cfg.moveSpeed * (input.sprint ? cfg.sprintMultiplier : 1.0);
+    const len = Math.hypot(input.dx, input.dz);
+    if (len > 0.05) {
+      const ix = input.dx / Math.max(1, len);
+      const iz = input.dz / Math.max(1, len);
+      // Move relative to camera yaw
+      const fwdX = -Math.sin(camYaw), fwdZ = -Math.cos(camYaw);
+      const rightX = Math.cos(camYaw), rightZ = -Math.sin(camYaw);
+      const wx = rightX * ix + fwdX * (-iz);
+      const wz = rightZ * ix + fwdZ * (-iz);
+      player.vx = wx * speed;
+      player.vz = wz * speed;
+      player.yaw = Math.atan2(wx, wz);
+      player.walkPhase += dt * (input.sprint ? 14 : 9.5);
+    } else {
+      player.vx *= Math.pow(0.001, dt);
+      player.vz *= Math.pow(0.001, dt);
+    }
+
+    player.x = Math.max(-38, Math.min(38, player.x + player.vx * dt));
+    player.z = Math.max(-38, Math.min(38, player.z + player.vz * dt));
+    player.vy -= cfg.gravity * dt;
+    player.y += player.vy * dt;
+    if (player.y <= 0.1) {
+      player.y = 0.1;
+      player.vy = 0;
+      player.grounded = true;
+    }
+  }
+
+  function renderGL() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(canvas.clientWidth * dpr);
+    const h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const env = scene.environment || {};
+    const topC = hexToRgb(env.skyTopHex, "#1E6FD9");
+    const botC = hexToRgb(env.skyBottomHex, "#BBE6FF");
+    const fogC = hexToRgb(env.fogHex, "#C4E2F5");
+    const sunC = hexToRgb(env.sunColorHex, "#FFF3C7");
+    const sunDir = env.sunDirection ? norm3([env.sunDirection.x, env.sunDirection.y, env.sunDirection.z]) : norm3([0.6, 0.9, 0.4]);
+
+    // 1. Sky Gradient
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(skyProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, meshes.sky.pb);
+    gl.enableVertexAttribArray(sLoc.aPos);
+    gl.vertexAttribPointer(sLoc.aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform3f(sLoc.uTop, topC[0], topC[1], topC[2]);
+    gl.uniform3f(sLoc.uBottom, botC[0], botC[1], botC[2]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.enable(gl.DEPTH_TEST);
+
+    // 2. Camera Matrices
+    let eye, target;
+    if (playMode) {
+      if (cameraMode === "FIRST_PERSON") {
+        eye = [player.x, player.y + 1.65, player.z];
+        target = [player.x - Math.sin(camYaw) * 6, player.y + 1.65 - Math.sin(camPitch - 0.3) * 3, player.z - Math.cos(camYaw) * 6];
+      } else if (cameraMode === "TOP_DOWN") {
+        eye = [player.x, 18, player.z + 8];
+        target = [player.x, player.y, player.z];
+      } else if (cameraMode === "SIDE_VIEW") {
+        eye = [player.x, player.y + 3.2, player.z + 13];
+        target = [player.x, player.y + 1.2, player.z];
+      } else {
+        eye = [
+          player.x + Math.sin(camYaw) * Math.cos(camPitch) * 9.5,
+          player.y + 2.4 + Math.sin(camPitch) * 6.5,
+          player.z + Math.cos(camYaw) * Math.cos(camPitch) * 9.5
+        ];
+        target = [player.x, player.y + 1.4, player.z];
+      }
+    } else {
+      eye = [
+        camTarget[0] + Math.sin(camYaw) * Math.cos(camPitch) * camDist,
+        camTarget[1] + Math.sin(camPitch) * camDist,
+        camTarget[2] + Math.cos(camYaw) * Math.cos(camPitch) * camDist
+      ];
+      target = camTarget;
+    }
+    lastEye = eye;
+    const proj = mat4Perspective(52 * Math.PI / 180, Math.max(0.5, w / h), 0.3, 220);
+    const view = mat4LookAt(eye, target, [0, 1, 0]);
+    lastVP = mat4Mul(proj, view);
+
+    // 3. Grid
+    if (showGrid && !playMode) {
+      gl.useProgram(lineProg);
+      gl.uniformMatrix4fv(lLoc.uVP, false, lastVP);
+      gl.uniform4f(lLoc.uColor, 1, 1, 1, 0.14);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+      gl.enableVertexAttribArray(lLoc.aPos);
+      gl.vertexAttribPointer(lLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.LINES, 0, gridCount);
+    }
+
+    // 4. Scene Objects
+    gl.useProgram(prog);
+    gl.uniformMatrix4fv(uLoc.uVP, false, lastVP);
+    gl.uniform3f(uLoc.uSunDir, sunDir[0], sunDir[1], sunDir[2]);
+    gl.uniform3f(uLoc.uSunColor, sunC[0], sunC[1], sunC[2]);
+    gl.uniform1f(uLoc.uAmbient, env.ambientIntensity != null ? env.ambientIntensity : 0.65);
+    gl.uniform1f(uLoc.uSunIntensity, env.sunIntensity != null ? env.sunIntensity : 1.25);
+    gl.uniform3f(uLoc.uFogColor, fogC[0], fogC[1], fogC[2]);
+    gl.uniform1f(uLoc.uFogDensity, env.fogDensity != null ? env.fogDensity : 0.011);
+    gl.uniform3f(uLoc.uCamPos, eye[0], eye[1], eye[2]);
+
+    const objs = scene.objects || [];
+    for (let i = 0; i < objs.length; i++) {
+      if (objs[i].type !== "WATER") renderObjectGL(objs[i]);
+    }
+    if (playMode && cameraMode !== "FIRST_PERSON") {
+      drawPlayerCharacter(player.x, player.y, player.z, player.yaw, player.walkPhase, false);
+    }
+    for (let i = 0; i < objs.length; i++) {
+      if (objs[i].type === "WATER") renderObjectGL(objs[i]);
+    }
+  }
+
+  // --- Software Canvas 2D Fallback (when WebGL is unavailable) ---
+  function renderFallback2D() {
+    if (!ctx2d) ctx2d = canvas.getContext("2d");
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const env = scene.environment || {};
+    const g = ctx2d.createLinearGradient(0, 0, 0, h);
+    g.addColorStop(0, env.skyTopHex || "#1E6FD9");
+    g.addColorStop(1, env.skyBottomHex || "#BBE6FF");
+    ctx2d.fillStyle = g;
+    ctx2d.fillRect(0, 0, w, h);
+
+    const cy = Math.cos(camYaw), sy = Math.sin(camYaw), cp = Math.cos(camPitch), sp = Math.sin(camPitch);
+    const items = [];
+    for (const o of (scene.objects || [])) {
+      if (o.visible === false) continue;
+      const dx = o.position.x - (playMode ? player.x : camTarget[0]);
+      const dy = o.position.y - (playMode ? player.y : camTarget[1]);
+      const dz = o.position.z - (playMode ? player.z : camTarget[2]);
+      const rx = dx*cy - dz*sy, rz = dx*sy + dz*cy;
+      const ry = dy*cp - rz*sp, rz2 = dy*sp + rz*cp + (playMode ? 14 : camDist);
+      if (rz2 <= 0.5) continue;
+      const f = Math.min(w, h) * 0.9 / rz2;
+      items.push({ o, sx: w/2 + rx*f, sy: h/2 - ry*f, depth: rz2, scale: f });
+    }
+    items.sort((a,b) => b.depth - a.depth);
+    for (const it of items) {
+      const s = Math.max(4, Math.min(240, Math.max(it.o.scale.x, it.o.scale.y) * it.scale * 0.65));
+      ctx2d.fillStyle = (it.o.material && it.o.material.colorHex) || "#64748B";
+      if (it.o.type === "TREE" || it.o.type === "MOUNTAIN" || it.o.type === "HILL") {
+        ctx2d.beginPath(); ctx2d.moveTo(it.sx, it.sy - s*1.1); ctx2d.lineTo(it.sx - s*0.6, it.sy + s*0.2); ctx2d.lineTo(it.sx + s*0.6, it.sy + s*0.2); ctx2d.fill();
+      } else {
+        ctx2d.fillRect(it.sx - s*0.45, it.sy - s*0.5, s*0.9, s*0.65);
+      }
+      if (it.o.id === selectedId) {
+        ctx2d.strokeStyle = "#A78BFA"; ctx2d.lineWidth = 2; ctx2d.strokeRect(it.sx - s*0.5, it.sy - s*0.6, s, s*0.8);
+      }
+    }
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    lastFrame = now;
+    stepSimulation(dt);
+    if (useWebGL) renderGL(); else renderFallback2D();
+
+    frameCounter++;
+    fpsTimer += dt;
+    if (fpsTimer >= 0.8) {
+      currentFps = Math.round(frameCounter / fpsTimer);
+      frameCounter = 0; fpsTimer = 0;
+      notifyHud(JSON.stringify({
+        fps: currentFps,
+        objects: (scene.objects || []).length,
+        px: Number(player.x.toFixed(1)),
+        py: Number(player.y.toFixed(1)),
+        pz: Number(player.z.toFixed(1)),
+        mode: useWebGL ? "WebGL" : "CanvasFallback"
+      }));
+    }
+    requestAnimationFrame(loop);
+  }
+
+  // --- Screen-space Object Picking ---
+  function pickObject(clientX, clientY) {
+    if (playMode || !scene.objects) return;
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = -(((clientY - rect.top) / rect.height) * 2 - 1);
+    let bestId = null, bestDist = 0.16;
+    for (const o of scene.objects) {
+      if (o.visible === false || o.type === "GROUND") continue;
+      const px = o.position.x, py = o.position.y + Math.min(1.5, o.scale.y * 0.5), pz = o.position.z;
+      const clipX = lastVP[0]*px + lastVP[4]*py + lastVP[8]*pz + lastVP[12];
+      const clipY = lastVP[1]*px + lastVP[5]*py + lastVP[9]*pz + lastVP[13];
+      const clipW = lastVP[3]*px + lastVP[7]*py + lastVP[11]*pz + lastVP[15];
+      if (clipW <= 0.1) continue;
+      const sx = clipX / clipW, sy = clipY / clipW;
+      const d = Math.hypot(sx - nx, sy - ny);
+      if (d < bestDist) { bestDist = d; bestId = o.id; }
+    }
+    if (bestId) { selectedId = bestId; notifySelect(bestId); }
+  }
+
+  // --- Touch & Pointer Controls ---
+  canvas.addEventListener("pointerdown", e => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 1) {
+      tapDownPos = { x: e.clientX, y: e.clientY };
+    } else if (pointers.size === 2) {
+      const pts = Array.from(pointers.values());
+      pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      pinchStartCamDist = camDist;
+      tapDownPos = null;
+    }
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!pointers.has(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 1) {
+      camYaw -= dx * 0.0085;
+      camPitch = Math.max(0.08, Math.min(1.42, camPitch + dy * 0.0075));
+      if (tapDownPos && Math.hypot(e.clientX - tapDownPos.x, e.clientY - tapDownPos.y) > 10) tapDownPos = null;
+    } else if (pointers.size === 2 && !playMode) {
+      const pts = Array.from(pointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (pinchStartDist > 10) {
+        camDist = Math.max(6, Math.min(68, pinchStartCamDist * (pinchStartDist / Math.max(10, dist))));
+      }
+    }
+  });
+  canvas.addEventListener("pointerup", e => {
+    if (tapDownPos && pointers.size === 1) pickObject(e.clientX, e.clientY);
+    pointers.delete(e.pointerId);
+    if (pointers.size === 0) tapDownPos = null;
+  });
+  canvas.addEventListener("pointercancel", e => { pointers.delete(e.pointerId); });
+
+  // --- Public Restricted API ---
+  window.loadProjectJson = function(jsonStr) {
+    try {
+      const parsed = JSON.parse(jsonStr);
+      project = parsed;
+      const idx = Math.max(0, Math.min((parsed.scenes || []).length - 1, parsed.activeSceneIndex || 0));
+      scene = (parsed.scenes && parsed.scenes[idx]) || scene;
+      cameraMode = (parsed.settings && parsed.settings.cameraMode) || "THIRD_PERSON";
+      if (!playMode) {
+        const sp = parsed.player && parsed.player.spawnPosition;
+        if (sp) { player.x = sp.x; player.y = Math.max(0.1, sp.y); player.z = sp.z; }
+      }
+    } catch (e) {
+      notifyError("Failed to load scene JSON: " + e.message);
+    }
+  };
+  window.setSelectedObject = function(id) { selectedId = id || null; };
+  window.setShowGrid = function(v) { showGrid = !!v; };
+  window.setPlayMode = function(on) {
+    playMode = !!on;
+    paused = false;
+    if (playMode) {
+      const sp = project && project.player && project.player.spawnPosition;
+      player.x = sp ? sp.x : 0; player.y = sp ? Math.max(0.1, sp.y) : 0.1; player.z = sp ? sp.z : 10;
+      player.vx = 0; player.vy = 0; player.vz = 0; player.yaw = Math.PI;
+    }
+  };
+  window.setPaused = function(p) { paused = !!p; };
+  window.restartPlay = function() {
+    const sp = project && project.player && project.player.spawnPosition;
+    player.x = sp ? sp.x : 0; player.y = sp ? Math.max(0.1, sp.y) : 0.1; player.z = sp ? sp.z : 10;
+    player.vx = 0; player.vy = 0; player.vz = 0; paused = false;
+  };
+  window.setInput = function(dx, dz, sprint) {
+    input.dx = Number(dx) || 0;
+    input.dz = Number(dz) || 0;
+    input.sprint = !!sprint;
+  };
+  window.triggerJump = function() {
+    if (playMode && !paused && player.grounded) {
+      const jf = (project && project.player && project.player.jumpForce) || 8.5;
+      player.vy = jf;
+      player.grounded = false;
+    }
+  };
+  window.setCameraMode = function(m) { cameraMode = m || "THIRD_PERSON"; };
+  window.resetCamera = function() { camYaw = 0.48; camPitch = 0.42; camDist = 28; camTarget = [0, 1.5, 0]; };
+  window.zoomCamera = function(delta) { camDist = Math.max(6, Math.min(68, camDist + Number(delta))); };
+
+  useWebGL = initWebGL();
+  notifyReady(useWebGL ? "WebGL" : "CanvasFallback");
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

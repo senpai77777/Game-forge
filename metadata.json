@@ -1,0 +1,6 @@
+{
+  "name": "GameForge Studio",
+  "description": "AI-assisted 2D and 3D mobile game creation studio with natural-language generation, live Three.js preview, scene editor, code editor, asset library, and ZIP export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
